@@ -77,6 +77,7 @@ set(IPTV_HEADERS src/addon.h
                  src/iptvsimple/data/EpgGenre.h
                  src/iptvsimple/data/MediaEntry.h
                  src/iptvsimple/data/StreamEntry.h
+                 src/iptvsimple/utilities/EpgCacheArchive.h
                  src/iptvsimple/utilities/FileUtils.h
                  src/iptvsimple/utilities/Logger.h
                  src/iptvsimple/utilities/SettingsMigration.h

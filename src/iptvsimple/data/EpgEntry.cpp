@@ -75,7 +75,7 @@ void EpgEntry::UpdateTo(kodi::addon::PVREPGTag& left, int iChannelUid, int timeS
   left.SetFlags(iFlags);
 }
 
-bool EpgEntry::SetEpgGenre(const std::vector<EpgGenre> genreMappings)
+bool EpgEntry::SetEpgGenre(const std::vector<EpgGenre>& genreMappings)
 {
   if (genreMappings.empty())
     return false;

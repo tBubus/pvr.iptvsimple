@@ -14,6 +14,8 @@
 #include "data/EpgEntry.h"
 #include "data/EpgGenre.h"
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -48,18 +50,38 @@ namespace iptvsimple
     void SetEPGMaxPastDays(int epgMaxPastDays);
     void SetEPGMaxFutureDays(int epgMaxFutureDays);
     void Clear();
-    void ReloadEPG();
+    bool ReloadEPG();
+    static bool IsFileSource(const std::string& location, bool configuredLocal);
 
     data::EpgEntry* GetLiveEPGEntry(const data::Channel& myChannel) const;
     data::EpgEntry* GetEPGEntry(const data::Channel& myChannel, time_t lookupTime) const;
     int GetEPGTimezoneShiftSecs(const data::Channel& myChannel) const;
 
   private:
-    static const XmltvFileFormat GetXMLTVFileFormat(const char* buffer);
+    static const XmltvFileFormat GetXMLTVFileFormat(const char* buffer, size_t size);
     static void MoveOldGenresXMLFileToNewLocation();
 
+    struct SourceState
+    {
+      int64_t modified = 0;
+      int64_t size = -1;
+      bool Valid() const { return modified > 0 && size > 0; }
+      bool operator==(const SourceState& other) const
+      {
+        return modified == other.modified && size == other.size;
+      }
+    };
+
     bool LoadEPG(time_t iStart, time_t iEnd);
-    bool GetXMLTVFileWithRetries(std::string& data);
+    bool ImportEPG(time_t iStart, time_t iEnd, bool direct, const SourceState& expected);
+    bool GetXMLTVFileWithRetries(std::string& data, bool direct);
+    bool UsesFileSnapshot() const;
+    SourceState GetSourceState() const;
+    std::string SnapshotKey() const;
+    std::string SnapshotPath() const;
+    bool ReadSnapshot(const std::string& key, const SourceState& expected, bool allowStale);
+    void WriteSnapshot();
+    void ApplyEpgMetadata();
     char* FillBufferFromXMLTVData(std::string& data, std::string& decompressedData);
     bool LoadChannelEpgs(const pugi::xml_node& rootElement);
     void LoadEpgEntries(const pugi::xml_node& rootElement, int epgWindowStart, int epgWindowEnd);
@@ -75,8 +97,14 @@ namespace iptvsimple
     std::string m_xmltvLocation;
     int m_epgTimeShift;
     bool m_tsOverride;
-    int m_lastStart;
-    int m_lastEnd;
+    time_t m_lastStart;
+    time_t m_lastEnd;
+    bool m_snapshotLoaded = false;
+    bool m_snapshotUsable = false;
+    bool m_snapshotCurrent = false;
+    std::string m_snapshotKey;
+    SourceState m_snapshotState;
+    std::chrono::steady_clock::time_point m_nextFileCheck{};
     int m_epgMaxPastDays;
     int m_epgMaxFutureDays;
     long m_epgMaxPastDaysSeconds;

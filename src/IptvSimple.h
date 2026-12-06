@@ -116,7 +116,6 @@ private:
   static LocalFileState GetLocalFileState(const std::string& path);
   void ResetWatchedFiles();
   bool WatchedFileChanged(WatchedFile& file);
-  bool LocalFilesChanged();
 
   std::shared_ptr<iptvsimple::InstanceSettings> m_settings;
 

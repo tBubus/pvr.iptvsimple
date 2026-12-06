@@ -138,6 +138,7 @@ PVR_ERROR IptvSimple::GetConnectionString(std::string& connection)
 void IptvSimple::Process()
 {
   unsigned int refreshTimer = 0;
+  auto nextEpgReloadAttempt = std::chrono::steady_clock::time_point{};
   time_t lastRefreshTimeSeconds = std::time(nullptr);
   int lastRefreshHour = m_settings->GetM3URefreshHour(); //ignore if we start during same hour
 
@@ -158,10 +159,13 @@ void IptvSimple::Process()
         lastRefreshHour != timeInfo.tm_hour && timeInfo.tm_hour == m_settings->GetM3URefreshHour())
       m_reloadChannelsGroupsAndEPG = true;
 
-    if (m_settings->ReloadOnLocalFileChange() && LocalFilesChanged())
+    bool epgFileChanged = false;
+    if (m_settings->ReloadOnLocalFileChange())
     {
-      Logger::Log(LEVEL_INFO, "%s - Local M3U/XMLTV file changed, reloading", __FUNCTION__);
-      m_reloadChannelsGroupsAndEPG = true;
+      const bool m3uFileChanged = WatchedFileChanged(m_watchedM3U);
+      epgFileChanged = WatchedFileChanged(m_watchedEpg);
+      if (m3uFileChanged)
+        m_reloadChannelsGroupsAndEPG = true;
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -171,12 +175,26 @@ void IptvSimple::Process()
 
       m_settings->ReloadAddonInstanceSettings();
       // Taken before loading, so a change made while loading is still picked up
+      const auto previousEpg = m_watchedEpg;
       ResetWatchedFiles();
       m_playlistLoader.ReloadPlayList();
-      m_epg.ReloadEPG(); // Reloading EPG also updates media
+      if (!m_epg.ReloadEPG() && m_watchedEpg.path == previousEpg.path)
+        m_watchedEpg.loaded = previousEpg.loaded;
 
       m_reloadChannelsGroupsAndEPG = false;
       refreshTimer = 0;
+    }
+    else if (m_running && epgFileChanged &&
+             std::chrono::steady_clock::now() >= nextEpgReloadAttempt)
+    {
+      Logger::Log(LEVEL_INFO, "%s - XMLTV file changed, reloading EPG only", __FUNCTION__);
+      if (m_epg.ReloadEPG())
+      {
+        m_watchedEpg.loaded = m_watchedEpg.seen;
+        nextEpgReloadAttempt = {};
+      }
+      else
+        nextEpgReloadAttempt = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     }
     lastRefreshHour = timeInfo.tm_hour;
   }
@@ -200,10 +218,12 @@ IptvSimple::LocalFileState IptvSimple::GetLocalFileState(const std::string& path
 
 void IptvSimple::ResetWatchedFiles()
 {
-  // Only local files are watched. An empty EPG path falls back to the url in the
-  // M3U header, which is remote, so it is not watched either.
+  // Also watch file-protocol EPG URLs (NFS/SMB), regardless of the path picker.
   m_watchedM3U.path = m_settings->GetM3UPathType() == PathType::LOCAL_PATH ? m_settings->GetM3UPath() : "";
-  m_watchedEpg.path = m_settings->GetEpgPathType() == PathType::LOCAL_PATH ? m_settings->GetEpgPath() : "";
+  const auto& epgLocation = m_settings->GetEpgLocation();
+  const bool configuredLocal = m_settings->GetEpgPathType() == PathType::LOCAL_PATH &&
+                               !m_settings->GetEpgPath().empty();
+  m_watchedEpg.path = Epg::IsFileSource(epgLocation, configuredLocal) ? epgLocation : "";
 
   for (WatchedFile* file : {&m_watchedM3U, &m_watchedEpg})
   {
@@ -225,14 +245,6 @@ bool IptvSimple::WatchedFileChanged(WatchedFile& file)
   const bool changed = exists && current != file.loaded && current == file.seen;
   file.seen = current;
   return changed;
-}
-
-bool IptvSimple::LocalFilesChanged()
-{
-  // Both files are checked every time so each keeps an up to date 'seen' state
-  const bool m3uChanged = WatchedFileChanged(m_watchedM3U);
-  const bool epgChanged = WatchedFileChanged(m_watchedEpg);
-  return m3uChanged || epgChanged;
 }
 
 /***************************************************************************

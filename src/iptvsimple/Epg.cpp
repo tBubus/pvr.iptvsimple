@@ -8,10 +8,14 @@
 #include "Epg.h"
 
 #include "utilities/FileUtils.h"
+#include "utilities/EpgCacheArchive.h"
 #include "utilities/Logger.h"
 #include "utilities/XMLUtils.h"
 
 #include <chrono>
+#include <cstring>
+#include <utility>
+#include <zlib.h>
 #include <regex>
 #include <thread>
 
@@ -63,6 +67,12 @@ void Epg::Clear()
 {
   m_channelEpgs.clear();
   m_genreMappings.clear();
+  m_snapshotLoaded = false;
+  m_snapshotUsable = false;
+  m_snapshotCurrent = false;
+  m_snapshotKey.clear();
+  m_snapshotState = {};
+  m_nextFileCheck = {};
 }
 
 void Epg::SetEPGMaxPastDays(int epgMaxPastDays)
@@ -85,7 +95,312 @@ void Epg::SetEPGMaxFutureDays(int epgMaxFutureDays)
     m_epgMaxFutureDaysSeconds = DEFAULT_EPG_MAX_DAYS * 24 * 60 * 60;
 }
 
+namespace
+{
+constexpr uint64_t PARSED_EPG_VERSION = 1;
+constexpr uint64_t MAX_CHANNELS = 100000;
+constexpr uint64_t MAX_PROGRAMMES = 3000000;
+constexpr auto FILE_CHECK_INTERVAL = std::chrono::seconds(30);
+
+void AppendKey(std::string& key, const std::string& value)
+{
+  key += std::to_string(value.size()) + ":" + value;
+}
+}
+
+bool Epg::IsFileSource(const std::string& location, bool configuredLocal)
+{
+  if (location.empty())
+    return false;
+  return configuredLocal || StringUtils::StartsWithNoCase(location, "nfs://") ||
+         StringUtils::StartsWithNoCase(location, "smb://") ||
+         StringUtils::StartsWithNoCase(location, "file://") ||
+         StringUtils::StartsWithNoCase(location, "special://");
+}
+
+bool Epg::UsesFileSnapshot() const
+{
+  return IsFileSource(m_xmltvLocation, m_settings->GetEpgPathType() == PathType::LOCAL_PATH &&
+                                     !m_settings->GetEpgPath().empty());
+}
+
+Epg::SourceState Epg::GetSourceState() const
+{
+  SourceState state;
+  kodi::vfs::FileStatus status;
+  if (kodi::vfs::StatFile(m_xmltvLocation, status))
+  {
+    state.modified = status.GetModificationTime();
+    state.size = static_cast<int64_t>(status.GetSize());
+  }
+  return state;
+}
+
+std::string Epg::SnapshotKey() const
+{
+  // ChannelEpg::UpdateFrom filters by the current playlist, so include all
+  // inputs used for channel/media matching. Time shifts are applied on query.
+  std::string key;
+  AppendKey(key, m_xmltvLocation);
+  AppendKey(key, m_settings->IgnoreCaseForEpgChannelIds() ? "1" : "0");
+  AppendKey(key, std::to_string(m_channels.GetChannelsList().size()));
+  for (const auto& channel : m_channels.GetChannelsList())
+  {
+    AppendKey(key, channel.GetTvgId());
+    AppendKey(key, channel.GetTvgName());
+    AppendKey(key, channel.GetChannelName());
+  }
+  AppendKey(key, std::to_string(m_media.GetMediaEntryList().size()));
+  for (const auto& entry : m_media.GetMediaEntryList())
+  {
+    AppendKey(key, entry.GetTvgId());
+    AppendKey(key, entry.GetTvgName());
+    AppendKey(key, entry.GetM3UName());
+  }
+  return key;
+}
+
+std::string Epg::SnapshotPath() const
+{
+  return FileUtils::GetUserDataAddonFilePath(m_settings->GetUserPath(),
+                                           m_settings->GetXMLTVCacheFilename() + ".parsed");
+}
+
+bool Epg::ReadSnapshot(const std::string& key, const SourceState& expected, bool allowStale)
+{
+  const auto started = std::chrono::steady_clock::now();
+  std::string path = SnapshotPath();
+  // Windows may need a backup rename when replacing an existing file.
+  if (!FileUtils::FileExists(path))
+    path += ".bak";
+  kodi::vfs::FileStatus status;
+  if (!kodi::vfs::StatFile(path, status) || status.GetSize() < 8 ||
+      status.GetSize() > EpgCacheArchive::MAX_BYTES + 8)
+    return false;
+
+  std::string bytes;
+  if (FileUtils::GetFileContents(path, bytes) <= 8 ||
+      bytes.size() > EpgCacheArchive::MAX_BYTES + 8)
+    return false;
+
+  // Verify the whole cache before allocating or decoding records.
+  uint64_t storedCrc = 0;
+  for (unsigned int shift = 0; shift < 64; shift += 8)
+    storedCrc |= static_cast<uint64_t>(static_cast<unsigned char>(
+        bytes[bytes.size() - 8 + shift / 8])) << shift;
+  bytes.resize(bytes.size() - 8);
+  if (storedCrc != crc32(0, reinterpret_cast<const Bytef*>(bytes.data()),
+                         static_cast<uInt>(bytes.size())))
+    return false;
+
+  EpgCacheArchive ar(bytes, true);
+  uint64_t version = 0;
+  std::string storedKey;
+  SourceState state;
+  uint64_t channelCount = 0;
+  if (!ar.Field(version) || version != PARSED_EPG_VERSION || !ar.Field(storedKey) ||
+      storedKey != key || !ar.Field(state.modified) || !ar.Field(state.size) ||
+      !state.Valid() || (!allowStale && !(state == expected)) ||
+      !ar.Field(channelCount) || channelCount == 0 || channelCount > MAX_CHANNELS ||
+      channelCount > ar.Remaining() / 32)
+    return false;
+
+  std::vector<ChannelEpg> channels;
+  channels.reserve(static_cast<size_t>(channelCount));
+  uint64_t total = 0;
+  for (uint64_t c = 0; c < channelCount; ++c)
+  {
+    ChannelEpg channel;
+    std::string id, icon;
+    uint64_t nameCount = 0;
+    if (!ar.Field(id) || id.empty() || !ar.Field(icon) || !ar.Field(nameCount) ||
+        nameCount > ar.Remaining() / 8)
+      return false;
+    channel.SetId(id);
+    channel.SetIconPath(icon);
+    for (uint64_t n = 0; n < nameCount; ++n)
+    {
+      std::string name;
+      if (!ar.Field(name))
+        return false;
+      channel.AddDisplayName(name);
+    }
+
+    uint64_t count = 0;
+    if (!ar.Field(count) || count > MAX_PROGRAMMES - total ||
+        count > ar.Remaining() / (27 * 8))
+      return false;
+    total += count;
+    for (uint64_t n = 0; n < count; ++n)
+    {
+      EpgEntry entry{m_settings};
+      if (!entry.Serialize(ar))
+        return false;
+      channel.AddEpgEntry(entry);
+    }
+    channels.emplace_back(std::move(channel));
+  }
+  if (ar.Remaining() != 0)
+    return false;
+
+  m_channelEpgs.swap(channels);
+  m_snapshotKey = key;
+  m_snapshotState = state;
+  m_snapshotLoaded = true;
+  m_snapshotUsable = true;
+  m_snapshotCurrent = state == expected;
+  ApplyEpgMetadata();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started).count();
+  Logger::Log(LEVEL_INFO, "%s - Parsed EPG cache restored: %lld ms%s", __FUNCTION__,
+              static_cast<long long>(elapsed), state == expected ? "" : " (last valid snapshot)");
+  return true;
+}
+
+void Epg::WriteSnapshot()
+{
+  if (!m_snapshotState.Valid() || m_channelEpgs.empty())
+    return;
+
+  const auto started = std::chrono::steady_clock::now();
+  std::string bytes;
+  EpgCacheArchive ar(bytes, false);
+  uint64_t version = PARSED_EPG_VERSION;
+  uint64_t channelCount = m_channelEpgs.size();
+  if (channelCount > MAX_CHANNELS || !ar.Field(version) || !ar.Field(m_snapshotKey) ||
+      !ar.Field(m_snapshotState.modified) || !ar.Field(m_snapshotState.size) ||
+      !ar.Field(channelCount))
+    return;
+
+  uint64_t total = 0;
+  for (auto& channel : m_channelEpgs)
+  {
+    std::string id = channel.GetId(), icon = channel.GetIconPath();
+    uint64_t nameCount = channel.GetDisplayNames().size();
+    if (!ar.Field(id) || !ar.Field(icon) || !ar.Field(nameCount))
+      return;
+    for (const auto& pair : channel.GetDisplayNames())
+    {
+      std::string name = pair.m_displayName;
+      if (!ar.Field(name))
+        return;
+    }
+    uint64_t count = channel.GetEpgEntries().size();
+    if (count > MAX_PROGRAMMES - total || !ar.Field(count))
+      return;
+    total += count;
+    for (auto& item : channel.GetEpgEntries())
+    {
+      if (!item.second.Serialize(ar))
+        return;
+    }
+  }
+
+  const uint64_t crc = crc32(0, reinterpret_cast<const Bytef*>(bytes.data()),
+                             static_cast<uInt>(bytes.size()));
+  for (unsigned int shift = 0; shift < 64; shift += 8)
+    bytes.push_back(static_cast<char>((crc >> shift) & 0xff));
+
+  const std::string path = SnapshotPath();
+  const std::string tempPath = path + ".tmp";
+  kodi::vfs::CFile file;
+  if (!file.OpenFileForWrite(tempPath, true))
+    return;
+  size_t offset = 0;
+  while (offset < bytes.size())
+  {
+    const auto written = file.Write(bytes.data() + offset, bytes.size() - offset);
+    if (written <= 0)
+      break;
+    offset += static_cast<size_t>(written);
+  }
+  file.Close();
+  bool replaced = offset == bytes.size() && kodi::vfs::RenameFile(tempPath, path);
+  if (!replaced && offset == bytes.size() && FileUtils::FileExists(path))
+  {
+    // Win32 VFS rename does not replace an existing target. Retain the old
+    // cache as a backup until the new, fully written cache is published.
+    const std::string backupPath = path + ".bak";
+    FileUtils::DeleteFile(backupPath);
+    if (kodi::vfs::RenameFile(path, backupPath))
+    {
+      replaced = kodi::vfs::RenameFile(tempPath, path);
+      if (replaced)
+        FileUtils::DeleteFile(backupPath);
+      else
+        kodi::vfs::RenameFile(backupPath, path);
+    }
+  }
+  if (!replaced)
+  {
+    FileUtils::DeleteFile(tempPath);
+    Logger::Log(LEVEL_ERROR, "%s - Could not replace parsed EPG cache", __FUNCTION__);
+    return;
+  }
+  FileUtils::DeleteFile(path + ".bak");
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started).count();
+  Logger::Log(LEVEL_INFO, "%s - Parsed EPG cache saved: %lld ms", __FUNCTION__,
+              static_cast<long long>(elapsed));
+}
+
 bool Epg::LoadEPG(time_t epgWindowStart, time_t epgWindowEnd)
+{
+  if (!UsesFileSnapshot())
+  {
+    m_snapshotLoaded = false;
+    m_snapshotUsable = false;
+    return ImportEPG(epgWindowStart, epgWindowEnd, false, {});
+  }
+
+  m_nextFileCheck = std::chrono::steady_clock::now() + FILE_CHECK_INTERVAL;
+  const std::string key = SnapshotKey();
+  const SourceState state = GetSourceState();
+  const bool sameSnapshot = m_snapshotLoaded && key == m_snapshotKey;
+  m_snapshotUsable = sameSnapshot;
+  m_snapshotCurrent = false;
+  if (sameSnapshot && state.Valid() && state == m_snapshotState)
+  {
+    m_snapshotCurrent = true;
+    Logger::Log(LEVEL_DEBUG, "%s - EPG source unchanged, using parsed RAM cache", __FUNCTION__);
+    return true;
+  }
+
+  if (!sameSnapshot && ReadSnapshot(key, state, !state.Valid()))
+    return true;
+
+  // Keep the entire file generation, not a moving Kodi time window. A
+  // previously stat-able source that is temporarily offline keeps its data.
+  if ((state.Valid() || !sameSnapshot || !m_snapshotState.Valid()) &&
+      ImportEPG(0, 0, true, state))
+  {
+    m_snapshotKey = key;
+    m_snapshotState = state;
+    m_snapshotLoaded = true;
+    m_snapshotUsable = true;
+    m_snapshotCurrent = true;
+    WriteSnapshot();
+    return true;
+  }
+
+  if (sameSnapshot)
+  {
+    Logger::Log(LEVEL_WARNING, "%s - EPG refresh failed, retaining last valid data", __FUNCTION__);
+    return true;
+  }
+
+  return ReadSnapshot(key, state, true);
+}
+
+void Epg::ApplyEpgMetadata()
+{
+  LoadGenres();
+  if (m_settings->GetEpgLogosMode() != EpgLogosMode::IGNORE_XMLTV)
+    ApplyChannelsLogosFromEPG();
+}
+
+bool Epg::ImportEPG(time_t epgWindowStart, time_t epgWindowEnd, bool direct,
+                    const SourceState& expected)
 {
   auto started = std::chrono::high_resolution_clock::now();
   Logger::Log(LEVEL_DEBUG, "%s - EPG Load Start", __FUNCTION__);
@@ -98,8 +413,13 @@ bool Epg::LoadEPG(time_t epgWindowStart, time_t epgWindowEnd)
 
   std::string data;
 
-  if (GetXMLTVFileWithRetries(data))
+  if (GetXMLTVFileWithRetries(data, direct))
   {
+    if (expected.Valid() && !(GetSourceState() == expected))
+    {
+      Logger::Log(LEVEL_WARNING, "%s - EPG source changed during read", __FUNCTION__);
+      return false;
+    }
     std::string decompressedData;
     char* buffer = FillBufferFromXMLTVData(data, decompressedData);
 
@@ -124,8 +444,12 @@ bool Epg::LoadEPG(time_t epgWindowStart, time_t epgWindowEnd)
       return false;
     }
 
+    auto previous = std::move(m_channelEpgs);
     if (!LoadChannelEpgs(rootElement))
+    {
+      m_channelEpgs = std::move(previous);
       return false;
+    }
 
     LoadEpgEntries(rootElement, epgWindowStart, epgWindowEnd);
 
@@ -136,10 +460,7 @@ bool Epg::LoadEPG(time_t epgWindowStart, time_t epgWindowEnd)
     return false;
   }
 
-  LoadGenres();
-
-  if (m_settings->GetEpgLogosMode() != EpgLogosMode::IGNORE_XMLTV)
-    ApplyChannelsLogosFromEPG();
+  ApplyEpgMetadata();
 
   int milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::high_resolution_clock::now() - started).count();
@@ -149,13 +470,13 @@ bool Epg::LoadEPG(time_t epgWindowStart, time_t epgWindowEnd)
   return true;
 }
 
-bool Epg::GetXMLTVFileWithRetries(std::string& data)
+bool Epg::GetXMLTVFileWithRetries(std::string& data, bool direct)
 {
   int bytesRead = 0;
   int count = 0;
 
   // Cache is only allowed if refresh mode is disabled
-  bool useEPGCache = m_settings->GetM3URefreshMode() != RefreshMode::DISABLED ? false : m_settings->UseEPGCache();
+  bool useEPGCache = !direct && m_settings->GetM3URefreshMode() == RefreshMode::DISABLED && m_settings->UseEPGCache();
 
   while (count < 3) // max 3 tries
   {
@@ -180,19 +501,21 @@ bool Epg::GetXMLTVFileWithRetries(std::string& data)
 char* Epg::FillBufferFromXMLTVData(std::string& data, std::string& decompressedData)
 {
   char* buffer = nullptr;
+  size_t size = data.size();
 
   // gzip packed
-  if (data[0] == '\x1F' && data[1] == '\x8B' && data[2] == '\x08')
+  if (data.size() >= 3 && data[0] == '\x1F' && data[1] == '\x8B' && data[2] == '\x08')
   {
     if (!FileUtils::GzipInflate(data, decompressedData))
     {
       Logger::Log(LEVEL_ERROR, "%s - Invalid EPG file '%s': unable to decompress gzip file.", __FUNCTION__, m_xmltvLocation.c_str());
       return nullptr;
     }
-    buffer = &(decompressedData[0]);
+    buffer = decompressedData.data();
+    size = decompressedData.size();
   }
   // xz packed
-  else if (data[0] == '\xFD' && data[1] == '7' && data[2] == 'z' &&
+  else if (data.size() >= 6 && data[0] == '\xFD' && data[1] == '7' && data[2] == 'z' &&
            data[3] == 'X' && data[4] == 'Z' && data[5] == '\x00')
   {
     if (!FileUtils::XzDecompress(data, decompressedData))
@@ -200,14 +523,15 @@ char* Epg::FillBufferFromXMLTVData(std::string& data, std::string& decompressedD
       Logger::Log(LEVEL_ERROR, "%s - Invalid EPG file '%s': unable to decompress xz/7z file.", __FUNCTION__, m_xmltvLocation.c_str());
       return nullptr;
     }
-    buffer = &(decompressedData[0]);
+    buffer = decompressedData.data();
+    size = decompressedData.size();
   }
   else
   {
     buffer = &(data[0]);
   }
 
-  XmltvFileFormat fileFormat = GetXMLTVFileFormat(buffer);
+  XmltvFileFormat fileFormat = GetXMLTVFileFormat(buffer, size);
 
   if (fileFormat == XmltvFileFormat::INVALID)
   {
@@ -221,52 +545,26 @@ char* Epg::FillBufferFromXMLTVData(std::string& data, std::string& decompressedD
   return buffer;
 }
 
-namespace {
-
-char GetLastValidCharInBuffer(const char* buffer)
+const XmltvFileFormat Epg::GetXMLTVFileFormat(const char* buffer, size_t size)
 {
-  size_t charIndex = std::strlen(buffer) - 1;
-  char lastValidChar = buffer[charIndex];
-
-  while (charIndex != 0 &&
-         (buffer[charIndex] == ' ' ||
-          buffer[charIndex] == '\t'||
-          buffer[charIndex] == '\n' ||
-          buffer[charIndex] == '\r' ||
-          buffer[charIndex] == '\f' ||
-          buffer[charIndex] == '\v'))
-  {
-    lastValidChar = buffer[--charIndex];
-  }
-
-  return lastValidChar;
-}
-
-} // unnamed namespace
-
-const XmltvFileFormat Epg::GetXMLTVFileFormat(const char* buffer)
-{
-  if (!buffer)
+  if (!buffer || size == 0)
     return XmltvFileFormat::INVALID;
 
-  if ((buffer[0] == '\x3C' && GetLastValidCharInBuffer(buffer) == '\x3E') || // Start with < and ends with >
-      (buffer[0] == '\x3C' && buffer[1] == '\x3F' &&  buffer[2] == '\x78' && // xml should starts with '<?xml'
-       buffer[3] == '\x6D' && buffer[4] == '\x6C'))
-  {
+  if (size >= 3 && std::memcmp(buffer, "\xEF\xBB\xBF", 3) == 0)
     return XmltvFileFormat::NORMAL;
-  }
 
-  // check for BOM
-  if (buffer[0] != '\xEF' || buffer[1] != '\xBB' || buffer[2] != '\xBF')
-  {
-    // check for tar archive
-    if (strcmp(buffer + 0x101, "ustar") || strcmp(buffer + 0x101, "GNUtar"))
-      return XmltvFileFormat::TAR_ARCHIVE;
-    else
-      return XmltvFileFormat::INVALID;
-  }
+  size_t start = 0;
+  while (start < size && std::strchr(" \t\r\n\f\v", buffer[start]) && buffer[start] != '\0')
+    ++start;
+  if (start < size && buffer[start] == '<')
+    return XmltvFileFormat::NORMAL;
 
-  return XmltvFileFormat::NORMAL;
+  // tar signatures reside in the header; never inspect outside the buffer.
+  if (size > 512 && (std::memcmp(buffer + 257, "ustar", 5) == 0 ||
+                     std::memcmp(buffer + 257, "GNUtar", 6) == 0))
+    return XmltvFileFormat::TAR_ARCHIVE;
+
+  return XmltvFileFormat::INVALID;
 }
 
 bool Epg::LoadChannelEpgs(const xml_node& rootElement)
@@ -364,7 +662,7 @@ void Epg::LoadEpgEntries(const xml_node& rootElement, int epgWindowStart, int ep
 }
 
 
-void Epg::ReloadEPG()
+bool Epg::ReloadEPG()
 {
   m_xmltvLocation = m_settings->GetEpgLocation();
   m_epgTimeShift = m_settings->GetEpgTimeshiftSecs();
@@ -372,17 +670,22 @@ void Epg::ReloadEPG()
   m_lastStart = 0;
   m_lastEnd = 0;
 
-  Clear();
+  if (!LoadEPG(m_lastStart, m_lastEnd))
+    return false;
 
-  if (LoadEPG(m_lastStart, m_lastEnd))
-  {
-    MergeEpgDataIntoMedia();
+  // Playlist reloads recreate channel/media objects even if XML is unchanged.
+  ApplyEpgMetadata();
+  MergeEpgDataIntoMedia();
 
-    for (const auto& myChannel : m_channels.GetChannelsList())
-      m_client->TriggerEpgUpdate(myChannel.GetUniqueId());
+  // Do not announce a new file generation when the source is unavailable.
+  if (UsesFileSnapshot() && !m_snapshotCurrent)
+    return false;
 
-    m_client->TriggerRecordingUpdate();
-  }
+  for (const auto& myChannel : m_channels.GetChannelsList())
+    m_client->TriggerEpgUpdate(myChannel.GetUniqueId());
+
+  m_client->TriggerRecordingUpdate();
+  return true;
 }
 
 PVR_ERROR Epg::GetEPGForChannel(int channelUid, time_t epgWindowStart, time_t epgWindowEnd, kodi::addon::PVREPGTagsResultSet& results)
@@ -392,17 +695,25 @@ PVR_ERROR Epg::GetEPGForChannel(int channelUid, time_t epgWindowStart, time_t ep
     if (myChannel.GetUniqueId() != channelUid)
       continue;
 
-    if (epgWindowStart > m_lastStart || epgWindowEnd > m_lastEnd)
+    if (UsesFileSnapshot())
     {
-      // reload EPG for new time interval only
-      LoadEPG(epgWindowStart, epgWindowEnd);
+      if (std::chrono::steady_clock::now() >= m_nextFileCheck)
       {
-        MergeEpgDataIntoMedia();
-
-        // doesn't matter is epg loaded or not we shouldn't try to load it for same interval
-        m_lastStart = static_cast<int>(epgWindowStart);
-        m_lastEnd = static_cast<int>(epgWindowEnd);
+        if (LoadEPG(epgWindowStart, epgWindowEnd))
+          MergeEpgDataIntoMedia();
       }
+      if (!m_snapshotUsable)
+        return PVR_ERROR_SERVER_ERROR;
+    }
+    else if (epgWindowStart > m_lastStart || epgWindowEnd > m_lastEnd)
+    {
+      if (m_xmltvLocation.empty())
+        return PVR_ERROR_NO_ERROR;
+      if (!LoadEPG(epgWindowStart, epgWindowEnd))
+        return PVR_ERROR_SERVER_ERROR;
+      MergeEpgDataIntoMedia();
+      m_lastStart = epgWindowStart;
+      m_lastEnd = epgWindowEnd;
     }
 
     ChannelEpg* channelEpg = FindEpgForChannel(myChannel);
@@ -531,7 +842,8 @@ void Epg::ApplyChannelsLogosFromEPG()
       continue;
 
     // 2 - prefer icon from epg
-    if (!channelEpg->GetIconPath().empty() && m_settings->GetEpgLogosMode() == EpgLogosMode::PREFER_XMLTV)
+    if (!channelEpg->GetIconPath().empty() && channel.GetIconPath() != channelEpg->GetIconPath() &&
+        m_settings->GetEpgLogosMode() == EpgLogosMode::PREFER_XMLTV)
     {
       m_channels.GetChannel(channel.GetUniqueId())->SetIconPath(channelEpg->GetIconPath());
       updated = true;

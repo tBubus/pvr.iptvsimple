@@ -51,9 +51,19 @@ int FileUtils::GetFileContents(const std::string& url, std::string& content)
   kodi::vfs::CFile file;
   if (file.OpenFile(url))
   {
-    char buffer[1024];
-    while (int bytesRead = file.Read(buffer, 1024))
-      content.append(buffer, bytesRead);
+    char buffer[64 * 1024];
+    while (true)
+    {
+      const auto bytesRead = file.Read(buffer, sizeof(buffer));
+      if (bytesRead == 0)
+        break;
+      if (bytesRead < 0)
+      {
+        content.clear();
+        break;
+      }
+      content.append(buffer, static_cast<size_t>(bytesRead));
+    }
   }
 
   return content.length();
